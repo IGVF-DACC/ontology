@@ -14,6 +14,7 @@ from ontology.base_slims import base_slims
 from ontology.ontology_assets import (
     ONTOLOGY_ASSET_DICT,
     METADATA_AUTHORITY,
+    generation_ontology_keys,
     get_igvf_portal_ontology_files_dir,
     is_catalog_only,
 )
@@ -488,15 +489,6 @@ def add_file_terms(terms, ontology_key, path):
     add_blank_human_taxon_relations(terms, data, ontology_key)
 
 
-def ontology_keys():
-    """Non-catalog ontologies in asset order. CLO is loaded with the others."""
-    return [
-        key
-        for key in ONTOLOGY_ASSET_DICT
-        if not is_catalog_only(key)
-    ]
-
-
 def assign_relation_sets(terms):
     for term in terms.values():
         related = set(term.get('parents', [])) | set(term.get('part_of', [])) | set(
@@ -567,7 +559,7 @@ def main(argv=None):
     args = parse_args(argv)
     files = [
         (ontology_key, get_local_ontology_path(ontology_key, force=args.force_download))
-        for ontology_key in ontology_keys()
+        for ontology_key in generation_ontology_keys()
     ]
 
     print("Generating ontology file...")

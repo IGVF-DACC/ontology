@@ -3,7 +3,7 @@ Updating ontologies
 
 This repository builds the combined ontology term file used for searching and validation in the IGVF application (`ontology.json`).
 
-Shared source config lives in `ontology/ontology_assets.py` (`ONTOLOGY_ASSET_DICT`): canonical download URI, OLS id, IGVF curated-set accession (`file_set`), and flags such as `catalog_only` / `in_whitelist`.
+Shared source config lives in `ontology/ontology_assets.py` (`ONTOLOGY_ASSET_DICT`): canonical download URI, OLS id, IGVF curated-set accession (`file_set`), and the `catalog_only` flag.
 
 There are two main scripts:
 
