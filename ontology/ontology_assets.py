@@ -127,7 +127,7 @@ ONTOLOGY_ASSET_DICT = {
     'vario': {
         # OLS loads this RDF/XML release. The OBO PURL serves an older
         # functional-syntax file, which is not the file OLS uses.
-        'local_file_name': 'vario.owl',
+        'local_file_name': 'vario.xml',
         'uri': 'https://variationontology.org/vario_download/VariO109.xml',
         'download_uri': 'https://variationontology.org/vario_download/VariO109.xml',
         'ols_id': 'vario',

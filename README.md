@@ -39,7 +39,7 @@ Catalog-only (download/metadata; not used in generation)
 | Key | File | Source URI | Curated set |
 | ----- | ------ | ------------ | ------------- |
 | chebi | chebi.owl | [http://purl.obolibrary.org/obo/chebi.owl](http://purl.obolibrary.org/obo/chebi.owl) | IGVFDS0762GKJU |
-| vario | vario.owl | [https://variationontology.org/vario_download/VariO109.xml](https://variationontology.org/vario_download/VariO109.xml) | IGVFDS3622SSGR |
+| vario | vario.xml | [https://variationontology.org/vario_download/VariO109.xml](https://variationontology.org/vario_download/VariO109.xml) | IGVFDS3622SSGR |
 | orphanet | ordo_orphanet.owl | [https://www.orphadata.com/data/ontologies/ordo/last_version/ordo_orphanet.owl](https://www.orphadata.com/data/ontologies/ordo/last_version/ordo_orphanet.owl) | IGVFDS9088SLTK |
 | cellosaurus | cellosaurus.obo | [https://ftp.expasy.org/databases/cellosaurus/cellosaurus.obo](https://ftp.expasy.org/databases/cellosaurus/cellosaurus.obo) | IGVFDS3922HDSH |
 | oncotree | oncotree.json | [https://oncotree.mskcc.org/api/tumorTypes?version=oncotree_latest_stable](https://oncotree.mskcc.org/api/tumorTypes?version=oncotree_latest_stable) | IGVFDS0171BVBY |

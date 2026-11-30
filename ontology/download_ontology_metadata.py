@@ -220,7 +220,7 @@ def last_modified_to_date(last_modified: str) -> str | None:
 
 def file_format_from_name(local_file_name: str) -> str:
     ext = os.path.splitext(local_file_name)[1].lstrip('.').lower()
-    if ext in ('owl', 'obo', 'json'):
+    if ext in ('owl', 'obo', 'json', 'xml'):
         return ext
     return 'owl'
 
