@@ -767,9 +767,6 @@ ntr_biosamples = {
     "NTR:0001131": {
         "name": "SNU-685"
     },
-    "NTR:0001132": {
-        "name": "K029AX"
-    },
     "NTR:0001133": {
         "name": "UO-31"
     },
@@ -913,7 +910,10 @@ ntr_biosamples = {
     },
     "NTR:0001180": {
         "name": "HCC2108"
-    }
+    },
+    "NTR:0001181": {
+        "name": "BICR 6"
+    },
 }
 
 ntr_phenotypes = {
