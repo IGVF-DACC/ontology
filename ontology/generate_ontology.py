@@ -1,9 +1,4 @@
 import requests
-from urllib.error import HTTPError
-from rdflib import ConjunctiveGraph, Namespace
-from rdflib import RDFS, RDF, BNode, OWL
-from rdflib.collection import Collection
-from rdflib import namespace
 import argparse
 import gzip
 import json
@@ -17,33 +12,27 @@ from ontology.ntr_terms import (
 from ontology.manual_slims import manual_slims
 from ontology.base_slims import base_slims
 from ontology.ontology_assets import (
-    METADATA_AUTHORITY,
     ONTOLOGY_ASSET_DICT,
-    generation_ontology_keys,
+    METADATA_AUTHORITY,
     get_igvf_portal_ontology_files_dir,
     is_catalog_only,
+)
+from ontology.inspector import (
+    INTERSECTION_OF,
+    Inspector,
+    N,
+    OBO,
+    OWL,
+    RDF_FIRST,
+    RDF_REST,
+    SOME_VALUES_FROM,
+    SUBCLASS,
+    is_blank,
+    node_text,
 )
 
 
 IGVF_API_BASE = 'https://api.data.igvf.org'
-
-OBO_OWL = Namespace('http://www.geneontology.org/formats/oboInOwl#')
-OBO = Namespace('http://purl.obolibrary.org/obo/')
-
-
-ALTERNATIVE_TERM = OBO['IAO_0000118']
-HAS_EXACT_SYNONYM = OBO_OWL['hasExactSynonym']
-PART_OF = OBO['BFO_0000050']
-DEVELOPS_FROM = OBO['RO_0002202']
-HUMAN_TAXON = OBO['NCBITaxon_9606']
-HAS_PART = OBO['BFO_0000051']
-DERIVES_FROM = OBO['RO_0001000']
-ACHIEVES_PLANNED_OBJECTIVE = OBO['OBI_0000417']
-DEFINITION = OBO['IAO_0000115']
-COMMENT = RDFS.comment
-OBOINOWL_DEPRECATED = OBO_OWL['deprecated']
-OWL_DEPRECATED = OWL['deprecated']
-OBOINOWL_OBSOLETE_CLASS = OBO_OWL['ObsoleteClass']
 
 
 PREFERRED_NAME = {
@@ -80,125 +69,29 @@ PREFERRED_NAME = {
     'OBI:0003034': 'CUT&Tag'
     }
 
-class Inspector(object):
 
-    """ Class that includes methods for querying an RDFS/OWL ontology """
-
-    def __init__(self, uri, comments=False):
-        super(Inspector, self).__init__()
-        self.rdf_graph = ConjunctiveGraph()
-        try:
-            self.rdf_graph.parse(uri, format='application/rdf+xml')
-        except HTTPError:
-            print("This uri is not found:", uri)
-        except Exception as e:
-            print("Can't parse the file:", uri)
-            print("Error:", e)
-
-        self.allclasses = self.__getAllClasses()
-        self.definitions = self.__get_all_definitions()
-        if comments:
-            self.comments = self.__get_all_comments()
-
-    def __is_obsolete(self, subject):
-        # Check for owl:deprecated true or oboInOwl:deprecated true
-        for predicate in [OWL.deprecated, OBOINOWL_DEPRECATED]:
-            for _, _, obj in self.rdf_graph.triples((subject, predicate, None)):
-                if str(obj).lower() == "true":
-                    return True
-
-        # Check if class is a subclass of oboInOwl:ObsoleteClass
-        for _, _, obj in self.rdf_graph.triples((subject, RDFS.subClassOf, OBOINOWL_OBSOLETE_CLASS)):
-            return True
-
-        # Check if the label starts with "obsolete:"
-        for _, _, label in self.rdf_graph.triples((subject, RDFS.label, None)):
-            if str(label).lower().startswith("obsolete:"):
-                return True
-
-        return False
-
-    def __getAllClasses(self):
-
-        classes = []
-        classes.append(OWL.Thing)
-        # subjuects that is type of class
-        for s in self.rdf_graph.subjects(RDF.type, RDFS.Class):
-            classes.append(s)
-        for s in self.rdf_graph.subjects(RDF.type, OWL.Class):
-            classes.append(s)
-        for o in self.rdf_graph.objects(None, RDFS.domain):
-            classes.append(o)
-        for o in self.rdf_graph.objects(None, RDFS.range):
-            classes.append(o)
-        for s, v, o in self.rdf_graph.triples((None, RDFS.subClassOf, None)):
-            classes.append(s)
-            classes.append(o)
-        for o in self.rdf_graph.objects(None, RDF.type):
-            classes.append(o)
-
-        classes = list(set(classes))
-        non_obsolete_classes = [cls for cls in classes if not self.__is_obsolete(cls)]
-        return sort_uri_list_by_name(non_obsolete_classes)
-    
-    def __get_all_definitions(self):
-        definitions = {}
-        for subj, definition in self.rdf_graph.subject_objects(predicate=DEFINITION):
-            definitions[getTermId(subj)] = str(definition)
-        return definitions
-    
-    def __get_all_comments(self):
-        comments = {}
-        for subj, comment in self.rdf_graph.subject_objects(predicate=COMMENT):
-            if getTermId(subj) not in comments:
-               comments[getTermId(subj)] = [str(comment)]
-            else:
-                comments[getTermId(subj)].append(str(comment))
-        return comments
-
-    # methods for getting ancestores and descendants of classes: by default, we do not include blank nodes
-    def get_classDirectSupers(self, aClass, excludeBnodes=True):
-        parents = set()
-        for o in self.rdf_graph.objects(aClass, RDFS.subClassOf):
-            if o != OWL.Thing:
-                if excludeBnodes:
-                    if type(o) != BNode:
-                        parents.add(o)
-                else:
-                    parents.add(o)
-        return list(parents)
-
-    def getSynonyms(self, anEntity):
-
-        synonyms = []
-        # Uberon synonyms and EFO synonyms
-        for o in self.rdf_graph.objects(anEntity, HAS_EXACT_SYNONYM):
-            synonyms += [str(o)]
-        # OBO synonyms
-        for o in self.rdf_graph.objects(anEntity, ALTERNATIVE_TERM):
-            synonyms += [str(o)]
-        return list(set(synonyms))
-
-
-def sort_uri_list_by_name(uri_list):
-
-    def get_last_bit(uri_string):
-        if '#' in uri_string:
-            x = uri_string.split('#')[1]
-        else:
-            x = uri_string.split('/')[-1]
-        return x
-
-    return sorted(uri_list, key=lambda uri: get_last_bit(str(uri)))
+OBO_ID_PREFIX = 'http://purl.obolibrary.org/obo/'
 
 
 def getTermId(term):
-    term_string = str(term)
+    """OBO Library local names become CURIEs. A numeric local name keeps the previous path segment."""
+    term_string = node_text(term)
     if '#' in term_string:
-        return term_string.split('#')[1].replace('_', ':')
+        head, local = term_string.split('#', 1)
     elif '/' in term_string:
-        return term_string.rsplit('/', 1)[1].replace('_', ':')
-    return term_string
+        head, local = term_string.rsplit('/', 1)
+    else:
+        return term_string
+    if local.isdigit():
+        previous = head.rstrip('/').rsplit('/', 1)[-1]
+        return f'{previous}:{local}'
+    # OBA_VT0001102 and PR_P08246 are CURIEs even though the code is not all digits.
+    if term_string.startswith(OBO_ID_PREFIX):
+        return local.replace('_', ':')
+    prefix, underscore, digits = local.partition('_')
+    if underscore and digits.isdigit() and prefix[:1].isalpha() and prefix.isalnum():
+        return f'{prefix}:{digits}'
+    return local
 
 
 def can_set_metadata(term_id, ontology_key):
@@ -213,18 +106,22 @@ def can_set_metadata(term_id, ontology_key):
 
 
 def apply_term_metadata(terms, term_id, data, label_subject, ontology_key):
-    """Set name/definition/preferred_name according to namespace authority rules."""
+    """Descriptive fields come from the namespace authority and from this term's uri."""
+    if not uses_term_uri(terms, term_id, label_subject):
+        return
     if not can_set_metadata(term_id, ontology_key):
         return
 
-    prefix = term_id.split(':', 1)[0] if ':' in term_id else None
-    if term_id in data.definitions:
-        if prefix in METADATA_AUTHORITY:
-            terms[term_id]['definition'] = data.definitions[term_id]
-        elif not terms[term_id].get('definition'):
-            terms[term_id]['definition'] = data.definitions[term_id]
+    terms[term_id]['is_obsolete'] = terms[term_id].get('is_obsolete', False) or data.is_obsolete(label_subject)
 
-    label = str(data.rdf_graph.value(label_subject, namespace.RDFS.label, default=''))
+    prefix = term_id.split(':', 1)[0] if ':' in term_id else None
+    for field, value in data.definition_fields(label_subject, ontology_key).items():
+        if prefix in METADATA_AUTHORITY:
+            terms[term_id][field] = value
+        elif not terms[term_id].get(field):
+            terms[term_id][field] = value
+
+    label = data.preferred_label(label_subject)
     if label:
         terms[term_id]['name'] = label
 
@@ -246,7 +143,6 @@ def getAncestors(parents, terms, key):
     queue = parents.copy()
     while queue:
         ancestor = queue.pop()
-        # ancestor can be obsolete, then ignore it
         if ancestor in terms:
             visited.append(ancestor)
             parents_of_ancestor = terms[ancestor][key]
@@ -367,164 +263,323 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
-def main(argv=None):
-    args = parse_args(argv)
-    force_download = args.force_download
+# Edges copied from a class. A different IRI must not leave these on the term.
+EDGE_FIELDS = (
+    'parents', 'part_of', 'develops_from', 'has_part',
+    'derives_from', 'achieves_planned_objective', 'synonyms',
+)
 
-    whitelist = []
-    for ontology_key in generation_ontology_keys():
-        path = get_local_ontology_path(ontology_key, force=force_download)
-        whitelist.append((ontology_key, path))
 
-    # CLO is excluded from the main whitelist and handled separately below.
-    clo_path = get_local_ontology_path('clo', force=force_download)
+# ontology_terms.source in the catalog. The key is the term prefix or the file key.
+# NTR terms are defined in ntr_terms.py, so their source is NTR.
+CATALOG_SOURCE = {
+    'bao': 'BAO',
+    'chebi': 'CHEBI',
+    'cl': 'CL',
+    'clo': 'CLO',
+    'doid': 'DOID',
+    'efo': 'EFO',
+    'encode': 'ENCODE',
+    'go': 'GO',
+    'hp': 'HPO',
+    'hpo': 'HPO',
+    'mondo': 'MONDO',
+    'ncit': 'NCIT',
+    'ntr': 'NTR',
+    'oba': 'OBA',
+    'obi': 'OBI',
+    'oncotree': 'Oncotree',
+    'ordo': 'ORPHANET',
+    'orphanet': 'ORPHANET',
+    'pcl': 'PCL',
+    'uberon': 'UBERON',
+    'vario': 'VARIO',
+    'xco': 'XCO',
+}
 
-    print("Generating ontology file...")
-    terms = {}
-    # Run on ontologies defined in whitelist
-    for ontology_key, path in whitelist:
-        print("Processing file from:", path)
-        data = Inspector(path)
-        for c in data.allclasses:
-            if type(c) == BNode:
-                for o in data.rdf_graph.objects(c, RDFS.subClassOf):
-                    if type(o) != BNode:
-                        for o1 in data.rdf_graph.objects(c, OWL.intersectionOf):
-                            collection = Collection(data.rdf_graph, o1)
-                            col_list = []
-                            for col in data.rdf_graph.objects(collection[1]):
-                                col_list.append(col)
-                            if HUMAN_TAXON in col_list:
-                                if PART_OF in col_list:
-                                    for subC in data.rdf_graph.objects(c, RDFS.subClassOf):
-                                        term_id = getTermId(collection[0])
-                                        if term_id not in terms:
-                                            terms[term_id] = {}
-                                        apply_term_metadata(
-                                            terms, term_id, data, collection[0], ontology_key
-                                        )
-                                        terms[term_id]['part_of'] = terms[term_id].get('part_of', []) + [getTermId(subC)]
-                                elif DEVELOPS_FROM in col_list:
-                                    for subC in data.rdf_graph.objects(c, RDFS.subClassOf):
-                                        term_id = getTermId(collection[0])
-                                        if term_id not in terms:
-                                            terms[term_id] = {}
-                                        apply_term_metadata(
-                                            terms, term_id, data, collection[0], ontology_key
-                                        )
-                                        terms[term_id]['develops_from'] = terms[term_id].get('develops_from', []) + [getTermId(subC)]
-            else:
-                term_id = getTermId(c)
-                if term_id not in terms:
-                    terms[term_id] = {}
-                apply_term_metadata(terms, term_id, data, c, ontology_key)
-                # Get all parents
-                for parent in data.get_classDirectSupers(c, excludeBnodes=False):
-                    if type(parent) == BNode:
-                        for s, v, o in data.rdf_graph.triples((parent, OWL.onProperty, None)):
-                            if o == PART_OF:
-                                for o1 in data.rdf_graph.objects(parent, OWL.someValuesFrom):
-                                    if type(o1) != BNode:
-                                        terms[term_id]['part_of'] = terms[term_id].get('part_of', []) + [getTermId(o1)]
-                            elif o == DEVELOPS_FROM:
-                                for o1 in data.rdf_graph.objects(parent, OWL.someValuesFrom):
-                                    if type(o1) != BNode:
-                                        terms[term_id]['develops_from'] = terms[term_id].get('develops_from', []) + [getTermId(o1)]
-                            elif o == HAS_PART:
-                                for o1 in data.rdf_graph.objects(parent, OWL.someValuesFrom):
-                                    if type(o1) != BNode:
-                                        terms[term_id]['has_part'] = terms[term_id].get('has_part', []) + [getTermId(o1)]
-                            elif o == DERIVES_FROM:
-                                for o1 in data.rdf_graph.objects(parent, OWL.someValuesFrom):
-                                    if type(o1) != BNode:
-                                        terms[term_id]['derives_from'] = terms[term_id].get('derives_from', []) + [getTermId(o1)]
-                                    else:
-                                        for o2 in data.rdf_graph.objects(o1, OWL.intersectionOf):
-                                            for o3 in data.rdf_graph.objects(o2, RDF.first):
-                                                if type(o3) != BNode:
-                                                    terms[term_id]['derives_from'] = terms[term_id].get('derives_from', []) + [getTermId(o3)]
-                                            for o3 in data.rdf_graph.objects(o2, RDF.rest):
-                                                for o4 in data.rdf_graph.objects(o3, RDF.first):
-                                                    for o5 in data.rdf_graph.objects(o4, OWL.someValuesFrom):
-                                                        for o6 in data.rdf_graph.objects(o5, OWL.intersectionOf):
-                                                            for o7 in data.rdf_graph.objects(o6, RDF.first):
-                                                                if type(o7) != BNode:
-                                                                    terms[term_id]['derives_from'] = terms[term_id].get('derives_from', []) + [getTermId(o7)]
-                                                                    for o8 in data.rdf_graph.objects(o6, RDF.rest):
-                                                                        for o9 in data.rdf_graph.objects(o8, RDF.first):
-                                                                            if type(o9) != BNode:
-                                                                                terms[term_id]['derives_from'] = terms[term_id].get('derives_from', []) + [getTermId(o9)]
-                            elif o == ACHIEVES_PLANNED_OBJECTIVE:
-                                for o1 in data.rdf_graph.objects(parent, OWL.someValuesFrom):
-                                    if type(o1) != BNode:
-                                        terms[term_id]['achieves_planned_objective'] = terms[term_id].get('achieves_planned_objective', []) + [getTermId(o1)]
-                    else:
-                        terms[term_id]['parents'] = terms[term_id].get('parents', []) + [getTermId(parent)]
-                synonyms = data.getSynonyms(c)
-                if synonyms:
-                    terms[term_id]['synonyms'] = list(set(terms[term_id].get('synonyms', []) + synonyms))
 
-    # Get only CLO terms from the CLO owl file
-    print("Processing file from:", clo_path)
-    data = Inspector(clo_path, comments=True)
-    for c in data.allclasses:
-        if c.startswith('http://purl.obolibrary.org/obo/CLO'):
-            term_id = getTermId(c)
-            if term_id not in terms:
-                terms[term_id] = {}
-                if term_id in data.comments:
-                    terms[term_id]['comments'] = data.comments[term_id]
-            apply_term_metadata(terms, term_id, data, c, 'clo')
-            synonyms = data.getSynonyms(c)
-            if synonyms:
-                terms[term_id]['synonyms'] = list(set(terms[term_id].get('synonyms', []) + synonyms))
-    
-    for term in terms:
-        terms[term]['data'] = list(set(terms[term].get('parents', [])) | set(terms[term].get('part_of', [])) | set(
-            terms[term].get('derives_from', [])) | set(terms[term].get('achieves_planned_objective', [])))
-        terms[term]['data_with_develops_from'] = list(set(terms[term].get('data', [])) | set(terms[term].get('develops_from', [])))
-    for term in terms:
-        terms[term]['closure'] = getAncestors(terms[term]['data'], terms, 'data')
-        terms[term]['closure_with_develops_from'] = getAncestors(
-            terms[term]['data_with_develops_from'], terms, 'data_with_develops_from')
-        terms[term]['closure'].append(term)
-        terms[term]['closure_with_develops_from'].append(term)
+def term_source(term_id, ontology_key=None):
+    """Catalog source for this term. HP is HPO and NTR is NTR. An unknown prefix uses the file."""
+    prefix = term_id.split(':', 1)[0] if ':' in term_id else ''
+    source = CATALOG_SOURCE.get(prefix.lower())
+    if source:
+        return source
+    if ontology_key:
+        return CATALOG_SOURCE.get(ontology_key.lower())
+    return None
 
-        keys = ['systems', 'organs', 'cells', 'assay', 'category', 'objectives', 'types']
-        for key in keys:
-            value = getBaseSlims(term, key, terms[term]['closure'])
+
+def term_authority(term_id):
+    if ':' not in term_id:
+        return None
+    return METADATA_AUTHORITY.get(term_id.split(':', 1)[0])
+
+
+def ensure_term(terms, term_id, uri=None, ontology_key=None):
+    """Record the term. The namespace authority replaces a uri from another IRI."""
+    term = terms.setdefault(term_id, {})
+    source = term_source(term_id, ontology_key)
+    if source and 'source' not in term:
+        term['source'] = source
+    if not uri:
+        return term_id
+    if term_authority(term_id) == ontology_key and term.get('uri') not in (None, uri):
+        for field in EDGE_FIELDS:
+            term.pop(field, None)
+        term['is_obsolete'] = False
+        term['uri'] = uri
+    elif not term.get('uri'):
+        term['uri'] = uri
+    return term_id
+
+
+def uses_term_uri(terms, term_id, node):
+    """True when node is the IRI stored for this term."""
+    iri = node_text(node)
+    return bool(iri) and iri == terms[term_id].get('uri')
+
+
+def append_term_id(terms, term_id, field, node):
+    terms[term_id][field] = terms[term_id].get(field, []) + [getTermId(node)]
+
+
+def add_synonyms(terms, term_id, data, subject):
+    synonyms = data.getSynonyms(subject)
+    if synonyms:
+        terms[term_id]['synonyms'] = list(set(terms[term_id].get('synonyms', []) + synonyms))
+
+
+ON_PROPERTY = N(OWL + 'onProperty')
+PART_OF = N(OBO + 'BFO_0000050')
+DEVELOPS_FROM = N(OBO + 'RO_0002202')
+HUMAN_TAXON = N(OBO + 'NCBITaxon_9606')
+HAS_PART = N(OBO + 'BFO_0000051')
+DERIVES_FROM = N(OBO + 'RO_0001000')
+ACHIEVES_PLANNED_OBJECTIVE = N(OBO + 'OBI_0000417')
+
+# Named fillers of these restrictions are stored under the field name.
+RESTRICTION_FIELDS = {
+    PART_OF: 'part_of',
+    DEVELOPS_FROM: 'develops_from',
+    HAS_PART: 'has_part',
+    ACHIEVES_PLANNED_OBJECTIVE: 'achieves_planned_objective',
+}
+
+
+def add_named_fillers(terms, term_id, data, restriction, field):
+    for filler in data.objects(restriction, SOME_VALUES_FROM):
+        if not is_blank(filler):
+            append_term_id(terms, term_id, field, filler)
+
+
+def add_derives_from(terms, term_id, data, restriction):
+    """Named derives_from fillers.
+
+    A named filler is stored as itself. A blank filler is an intersection list.
+    Each named rdf:first member is stored. The rdf:rest member is not stored
+    directly: its rdf:first is a restriction, and that restriction's filler is
+    one more intersection, walked by add_intersection_members. There, each
+    named first member is stored, and the following named rest member is
+    stored once for every named first member.
+    """
+    for filler in data.objects(restriction, SOME_VALUES_FROM):
+        if not is_blank(filler):
+            append_term_id(terms, term_id, 'derives_from', filler)
+            continue
+        for intersection in data.objects(filler, INTERSECTION_OF):
+            for first in data.objects(intersection, RDF_FIRST):
+                if not is_blank(first):
+                    append_term_id(terms, term_id, 'derives_from', first)
+            for rest in data.objects(intersection, RDF_REST):
+                for rest_first in data.objects(rest, RDF_FIRST):
+                    for inner_filler in data.objects(rest_first, SOME_VALUES_FROM):
+                        for inner_intersection in data.objects(inner_filler, INTERSECTION_OF):
+                            add_intersection_members(terms, term_id, data, inner_intersection)
+
+
+def add_intersection_members(terms, term_id, data, intersection):
+    for member in data.objects(intersection, RDF_FIRST):
+        if is_blank(member):
+            continue
+        append_term_id(terms, term_id, 'derives_from', member)
+        for rest in data.objects(intersection, RDF_REST):
+            for next_member in data.objects(rest, RDF_FIRST):
+                if not is_blank(next_member):
+                    append_term_id(terms, term_id, 'derives_from', next_member)
+
+
+def add_restriction(terms, term_id, data, restriction):
+    for _subject, _predicate, prop in data.triples(restriction, ON_PROPERTY, None):
+        field = RESTRICTION_FIELDS.get(prop)
+        if field:
+            add_named_fillers(terms, term_id, data, restriction, field)
+        elif prop == DERIVES_FROM:
+            add_derives_from(terms, term_id, data, restriction)
+
+
+def add_parents(terms, term_id, data, cls):
+    for parent in data.get_classDirectSupers(cls, excludeBnodes=False):
+        if is_blank(parent):
+            add_restriction(terms, term_id, data, parent)
+        else:
+            append_term_id(terms, term_id, 'parents', parent)
+
+
+def human_relation_field(data, collection):
+    """part_of or develops_from when the second list member is a human restriction."""
+    if len(collection) < 2:
+        return None
+    related = list(data.objects(collection[1]))
+    if HUMAN_TAXON not in related:
+        return None
+    if PART_OF in related:
+        return 'part_of'
+    if DEVELOPS_FROM in related:
+        return 'develops_from'
+    return None
+
+
+def add_human_taxon_relations(terms, data, blank, ontology_key):
+    """Record each named superclass once for a human intersection on a blank class."""
+    named_superclasses = [
+        node for node in data.objects(blank, SUBCLASS) if not is_blank(node)
+    ]
+    if not named_superclasses:
+        return
+    for intersection in data.objects(blank, INTERSECTION_OF):
+        collection = data.rdf_list(intersection)
+        field = human_relation_field(data, collection)
+        if field is None:
+            continue
+        term_id = ensure_term(
+            terms, getTermId(collection[0]), node_text(collection[0]), ontology_key)
+        apply_term_metadata(terms, term_id, data, collection[0], ontology_key)
+        if not uses_term_uri(terms, term_id, collection[0]):
+            continue
+        for superclass in named_superclasses:
+            append_term_id(terms, term_id, field, superclass)
+
+
+def add_blank_human_taxon_relations(terms, data, ontology_key):
+    """Named classes are the only classes. Walk blank intersections separately."""
+    seen = set()
+    for subject, _obj in data.subject_objects(SUBCLASS):
+        if not is_blank(subject) or subject in seen:
+            continue
+        seen.add(subject)
+        add_human_taxon_relations(terms, data, subject, ontology_key)
+
+
+def add_class(terms, data, cls, ontology_key):
+    term_id = ensure_term(terms, getTermId(cls), node_text(cls), ontology_key)
+    apply_term_metadata(terms, term_id, data, cls, ontology_key)
+    if not uses_term_uri(terms, term_id, cls):
+        return
+    add_parents(terms, term_id, data, cls)
+    if can_set_metadata(term_id, ontology_key):
+        add_synonyms(terms, term_id, data, cls)
+
+
+def add_file_terms(terms, ontology_key, path):
+    print("Processing file from:", path)
+    data = Inspector(path)
+    for cls in data.allclasses:
+        add_class(terms, data, cls, ontology_key)
+    add_blank_human_taxon_relations(terms, data, ontology_key)
+
+
+def ontology_keys():
+    """Non-catalog ontologies in asset order. CLO is loaded with the others."""
+    return [
+        key
+        for key in ONTOLOGY_ASSET_DICT
+        if not is_catalog_only(key)
+    ]
+
+
+def assign_relation_sets(terms):
+    for term in terms.values():
+        related = set(term.get('parents', [])) | set(term.get('part_of', [])) | set(
+            term.get('derives_from', [])) | set(term.get('achieves_planned_objective', []))
+        term['data'] = list(related)
+        term['data_with_develops_from'] = list(related | set(term.get('develops_from', [])))
+
+
+SLIM_KEYS = ['systems', 'organs', 'cells', 'assay', 'category', 'objectives', 'types']
+
+
+def assign_closures_and_slims(terms):
+    for term_id, term in terms.items():
+        term['closure'] = getAncestors(term['data'], terms, 'data')
+        term['closure_with_develops_from'] = getAncestors(
+            term['data_with_develops_from'], terms, 'data_with_develops_from')
+        term['closure'].append(term_id)
+        term['closure_with_develops_from'].append(term_id)
+
+        for key in SLIM_KEYS:
+            value = getBaseSlims(term_id, key, term['closure'])
             if value:
-                terms[term][key] = value
-        
-        developmental = getBaseSlims(term, 'developmental', terms[term]['closure_with_develops_from'])
+                term[key] = value
+        developmental = getBaseSlims(term_id, 'developmental', term['closure_with_develops_from'])
         if developmental:
-            terms[term]['developmental'] = developmental
+            term['developmental'] = developmental
 
-    for term in terms:
-        keys_to_remove = ['closure', 'parents', 'develops_from', 'has_part', 'achieves_planned_objective', 
-            'data', 'data_with_develops_from', 'part_of', 'derives_from']
-        for key in keys_to_remove:
-            terms[term].pop(key, None)
 
+STRUCTURAL_KEYS = [
+    'closure', 'parents', 'develops_from', 'has_part', 'achieves_planned_objective',
+    'data', 'data_with_develops_from', 'part_of', 'derives_from',
+]
+
+
+def assign_ancestor_names(terms):
+    for term in terms.values():
+        for key in STRUCTURAL_KEYS:
+            term.pop(key, None)
         ancestors = []
-        for term_id in terms[term]['closure_with_develops_from']:
-            term_label = terms[term_id].get('name', '')
-            if term_label:
-                ancestors.append(term_label)
+        for term_id in term['closure_with_develops_from']:
+            label = terms[term_id].get('name', '')
+            if label:
+                ancestors.append(label)
         if ancestors:
-            terms[term]['ancestors'] = list(set(ancestors))
-        terms[term].pop('closure_with_develops_from', None)
+            term['ancestors'] = list(set(ancestors))
+        term.pop('closure_with_develops_from', None)
 
-    drop_terms_without_name(terms)
 
+def add_ntr_terms(terms):
     terms.update(ntr_assays)
     terms.update(ntr_biosamples)
+    for term_id, term in terms.items():
+        term.setdefault('is_obsolete', False)
+        source = term_source(term_id)
+        if source:
+            term.setdefault('source', source)
 
+
+def write_ontology_json(terms):
     today = date.today().strftime('%Y-%m-%d')
     file_name = 'ontology-' + today + '.json'
     with open(file_name, 'w') as outfile:
         json.dump(terms, outfile)
     print('Ontology json file is generated:', file_name)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    files = [
+        (ontology_key, get_local_ontology_path(ontology_key, force=args.force_download))
+        for ontology_key in ontology_keys()
+    ]
+
+    print("Generating ontology file...")
+    terms = {}
+    for ontology_key, path in files:
+        add_file_terms(terms, ontology_key, path)
+    assign_relation_sets(terms)
+    assign_closures_and_slims(terms)
+    assign_ancestor_names(terms)
+    drop_terms_without_name(terms)
+    add_ntr_terms(terms)
+    write_ontology_json(terms)
 
 
 if __name__ == '__main__':
