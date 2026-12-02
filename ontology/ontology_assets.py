@@ -62,12 +62,10 @@ ONTOLOGY_ASSET_DICT = {
         'file_set': 'IGVFDS2602QLHH',
     },
     'clo': {
-        # Downloaded for generation, but processed in a dedicated CLO-only pass.
         'local_file_name': 'clo.owl',
         'uri': 'http://purl.obolibrary.org/obo/clo.owl',
         'ols_id': 'clo',
         'file_set': 'IGVFDS7562BUEW',
-        'in_whitelist': False,
     },
     'doid': {
         'local_file_name': 'doid.owl',
@@ -192,13 +190,9 @@ def is_catalog_only(ontology_key: str) -> bool:
 
 
 def generation_ontology_keys():
-    """Ontology keys used in the main generate_ontology whitelist.
-
-    Excludes catalog-only assets and ontologies handled in dedicated passes
-    (e.g. CLO with in_whitelist=False).
-    """
+    """Non-catalog ontology keys, in ONTOLOGY_ASSET_DICT order."""
     return [
         key
-        for key, asset in ONTOLOGY_ASSET_DICT.items()
-        if not is_catalog_only(key) and asset.get('in_whitelist', True)
+        for key in ONTOLOGY_ASSET_DICT
+        if not is_catalog_only(key)
     ]
