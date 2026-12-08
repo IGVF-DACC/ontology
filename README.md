@@ -3,7 +3,7 @@ Updating ontologies
 
 This repository builds the combined ontology term file used for searching and validation in the IGVF application (`ontology.json`).
 
-Shared source config lives in `ontology/ontology_assets.py` (`ONTOLOGY_ASSET_DICT`): canonical download URI, OLS id, IGVF curated-set accession (`file_set`), and flags such as `catalog_only` / `in_whitelist`.
+Shared source config lives in `ontology/ontology_assets.py` (`ONTOLOGY_ASSET_DICT`): canonical download URI, OLS id, IGVF curated-set accession (`file_set`), and the `catalog_only` flag.
 
 There are two main scripts:
 
@@ -92,7 +92,55 @@ generate_ontology --force-download
 
 * Default: use cached files under `ontology_files_from_igvf_portal/` when present.
 * `--force-download`: re-fetch from the portal even if cached.
-* Output: `ontology-YYYY-MM-DD.json` in the current working directory.
+* Output: `ontology-YYYY-MM-DD.json` in the current working directory. The file is a map of term id to term. A field is omitted when the term has no value for it.
+
+`UBERON:0000948` (heart) is one term. The `ancestors` list below is shortened; the generated file has 82 names.
+
+```json
+{
+  "UBERON:0000948": {
+    "source": "UBERON",
+    "uri": "http://purl.obolibrary.org/obo/UBERON_0000948",
+    "is_obsolete": false,
+    "definition": "A myogenic muscular circulatory organ found in the vertebrate cardiovascular system composed of chambers of cardiac muscle. It is the primary circulatory organ.",
+    "comments": [
+      "Taxon notes:\" the ascidian tube-like heart lacks chambers....The ascidian heart is formed after metamorphosis as a simple tube-like structure with a single-layered myoepithelium that is continuous with a single-layered pericar- dial wall. It lacks chambers and endocardium.... The innovation of the chambered heart was a key event in vertebrate evolution, because the chambered heart generates one-way blood flow with high pressure, a critical requirement for the efficient blood supply of large-body vertebrates... all extant vertebrates have hearts with two or more chambers (Moorman and Christoffels 2003)\" DOI:10.1101/gad.1485706"
+    ],
+    "name": "heart",
+    "synonyms": [
+      "chambered heart",
+      "vertebrate heart"
+    ],
+    "systems": ["circulatory system"],
+    "organs": ["heart"],
+    "developmental": ["mesoderm"],
+    "ancestors": [
+      "heart",
+      "organ",
+      "circulatory organ",
+      "circulatory system",
+      "anatomical structure",
+      "material anatomical entity",
+      "mesoderm",
+      "entity"
+    ]
+  }
+}
+```
+
+Fields on a term:
+
+* `name`: the `rdfs:label`.
+* `source`: the ontology that owns the term, such as `UBERON`, `CL`, `HPO`, or `NTR`.
+* `uri`: the class IRI. NTR terms have no `uri`.
+* `is_obsolete`: `true` when the class is marked obsolete or deprecated.
+* `preferred_name`: a short IGVF name, such as `ChIP-seq` for the ChIP-seq assay.
+* `definition`: the `IAO:0000115` text, or the EFO definition property. One string.
+* `description`: a Dublin Core description. One string.
+* `comments`: the `rdfs:comment` values. A list of strings. EFO and BAO do not store this field.
+* `synonyms`: exact and alternative synonyms. A list of strings.
+* `ancestors`: names of the term and its ancestors.
+* `systems`, `organs`, `cells`, `developmental`, `assay`, `category`, `objectives`, `types`: slim names. Each is a list, present when the term or an ancestor is in that slim.
 
 Both `ontology_files/` and `ontology_files_from_igvf_portal/` are gitignored.
 

@@ -22,7 +22,7 @@ setup(
     },
 
     install_requires = [
-        "rdflib==6.2.0",
+        "pyoxigraph==0.5.13",
         "requests==2.27.1"
     ],
 )
