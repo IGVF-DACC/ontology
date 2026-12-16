@@ -60,6 +60,7 @@ Use this when refreshing source files for IGVF portal upload (curated sets).
 
 ```bash
 python -m ontology.download_ontology_metadata
+python -m ontology.download_ontology_metadata --keep
 python -m ontology.download_ontology_metadata --dry-run
 python -m ontology.download_ontology_metadata --ontology xco,bao
 python -m ontology.download_ontology_metadata -o ontology_files_metadata.json
@@ -67,8 +68,10 @@ python -m ontology.download_ontology_metadata -o ontology_files_metadata.json
 
 Behavior:
 
-* Downloads each asset’s `uri` (or `download_uri` when set: BAO GitHub mirror, ChEBI `.owl.gz`, VariO RDF/XML). OWL/OBO downloads are gzipped locally for portal upload; JSON files (OncoTree) are packaged as `.tar.gz`.
-* Writes `ontology_files_metadata-YYYY-MM-DD.json` with per-file portal fields (`content_type`, `file_format`, `award`, `lab`, `file_set`, `source_url`, `version`, `controlled_access`, `submitted_file_name`).
+* Downloads each asset’s `uri` (or `download_uri` when set: BAO GitHub mirror, ChEBI `.owl.gz`, VariO RDF/XML). `file_format` comes from the asset (`owl`, `obo`, `xml`, or `tar`). OWL, OBO, and XML downloads are gzipped locally for portal upload. OncoTree (`file_format` `tar`) is packaged as `.tar.gz`. When the response `Content-Encoding` is `gzip`, those gzip bytes are saved as the `.gz` archive instead of being decoded and compressed again. The download step reads that stream through to confirm it is complete and does not unpack it. `tar_gz_file` unpacks a gzip OncoTree download, then packs the plain JSON into `oncotree.tar.gz`. A download whose saved size does not match `Content-Length`, or a `.gz` that ends early, is retried. If it still fails, that ontology is skipped and the rest of the run continues.
+* Compares the download with the released file in that ontology’s IGVF curated set. The file is unchanged only when both `version` and `content_md5sum` match. `content_md5sum` is the MD5 of the uncompressed submitted archive. `--dry-run` does not download files and does not compare them with the portal.
+* By default, unchanged files are left out of the metadata JSON. `--keep` records them anyway. A saved file includes `reason_to_keep` (version changed, content MD5 changed, no released portal file, kept with `--keep`, or dry run).
+* Writes `ontology_files_metadata-YYYY-MM-DD.json` with per-file portal fields (`content_type`, `file_format`, `award`, `lab`, `file_set`, `source_url`, `version`, `controlled_access`, `submitted_file_name`) plus `reason_to_keep`.
 * Version resolution order:
   1. Cellosaurus: [https://api.cellosaurus.org/release-info](https://api.cellosaurus.org/release-info)
   2. OncoTree: [https://oncotree.mskcc.org/api/versions](https://oncotree.mskcc.org/api/versions) (`release_date` of `oncotree_latest_stable`)
