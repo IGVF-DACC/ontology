@@ -6,8 +6,9 @@ Uses shared source config from ontology.ontology_assets.
 Download:
   Use ONTOLOGY_ASSET_DICT download_uri when set, else uri.
   ChEBI download_uri is the official .owl.gz; VariO download_uri is the
-  RDF/XML release OLS loads. OWL/OBO files are
-  gzipped locally. JSON files (OncoTree) are packaged as .tar.gz.
+  RDF/XML release OLS loads. file_format comes from the asset.
+  OWL, OBO, and XML files are gzipped locally. OncoTree (file_format tar)
+  is packaged as .tar.gz.
   Metadata submitted_file_name points at the compressed archive.
   Metadata source_url always uses uri.
 
@@ -19,11 +20,19 @@ Version:
   4. Fallback: HTTP Last-Modified of the download URL
 
 Modes:
-  default   Resolve release metadata, download OWL files, write metadata JSON
-  --dry-run Resolve release metadata and write metadata JSON only (no download)
+  default   Resolve release metadata, download OWL files, write metadata JSON.
+            Omit an ontology when its version and content_md5sum both match
+            the released file in its IGVF curated set.
+  --keep    Write metadata even when the portal file is unchanged.
+  --dry-run Resolve release metadata and write metadata JSON only.
+            Do not download files or compare them with the portal.
+
+A saved file includes reason_to_keep. A file is new when version or content_md5sum
+differs from the released portal file, or when that file cannot be compared.
 
 Examples:
   python -m ontology.download_ontology_metadata
+  python -m ontology.download_ontology_metadata --keep
   python -m ontology.download_ontology_metadata --dry-run
   python -m ontology.download_ontology_metadata --ontology xco,bao
   python -m ontology.download_ontology_metadata -o ontology_files_metadata.json
@@ -33,15 +42,19 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import os
 import re
 import shutil
 import tarfile
+import time
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from ontology.ontology_assets import (
     ONTOLOGY_ASSET_DICT,
@@ -52,10 +65,51 @@ from ontology.ontology_assets import (
 
 DEFAULT_AWARD = '/awards/Community/'
 DEFAULT_LAB = '/labs/community/'
+IGVF_API_BASE = 'https://api.data.igvf.org'
 OLS_ONTOLOGY_URL = 'https://www.ebi.ac.uk/ols4/api/ontologies/{ols_id}'
 CELLOSAURUS_RELEASE_INFO_URL = 'https://api.cellosaurus.org/release-info'
 ONCOTREE_VERSIONS_URL = 'https://oncotree.mskcc.org/api/versions'
 ONCOTREE_LATEST_STABLE_ID = 'oncotree_latest_stable'
+# Same retry settings as IGVF checkfiles portal requests.
+REQUEST_RETRIES = 5
+REQUEST_BACKOFF_FACTOR = 1
+REQUEST_TIMEOUT = (10, 300)
+REQUEST_RETRY_STATUS_CODES = (429, 500, 502, 503, 504)
+
+
+class IncompleteDownload(Exception):
+    """The response ended before the full file was saved."""
+
+
+def make_session() -> requests.Session:
+    """Session that retries connect, read, and transient HTTP status failures."""
+    session = requests.Session()
+    retry = Retry(
+        total=REQUEST_RETRIES,
+        backoff_factor=REQUEST_BACKOFF_FACTOR,
+        status_forcelist=REQUEST_RETRY_STATUS_CODES,
+        allowed_methods=frozenset({'GET', 'HEAD'}),
+        raise_on_status=False,
+    )
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount('https://', adapter)
+    session.mount('http://', adapter)
+    return session
+
+
+def request(method: str, url: str, **kwargs):
+    """HTTP request with the checkfiles retry policy. Raises when the response is not ok."""
+    session = make_session()
+    response = getattr(session, method.lower())(
+        url, timeout=REQUEST_TIMEOUT, **kwargs
+    )
+    if not response.ok:
+        print(
+            f'{method.upper()} {url} returned {response.status_code}: '
+            f'{response.text[:1000]}'
+        )
+        response.raise_for_status()
+    return response
 
 
 def get_release_info(owl_file_name: str) -> dict:
@@ -92,10 +146,10 @@ def get_release_info(owl_file_name: str) -> dict:
         print(f'source_url: {source_url}')
     if version:
         print(f'version: {version}')
-    print()
 
     return {
         'local_file_name': local_file_name,
+        'file_format': asset['file_format'],
         'source_url': source_url,
         'download_url': download_url,
         'version': version,
@@ -106,7 +160,7 @@ def get_release_info(owl_file_name: str) -> dict:
 def get_cellosaurus_version() -> str | None:
     """Return Cellosaurus release version from api.cellosaurus.org."""
     try:
-        response = requests.get(CELLOSAURUS_RELEASE_INFO_URL, timeout=60)
+        response = request('GET', CELLOSAURUS_RELEASE_INFO_URL)
         if response.status_code != 200:
             return None
         data = response.json()
@@ -127,7 +181,7 @@ def get_cellosaurus_version() -> str | None:
 def get_oncotree_version() -> str | None:
     """Return OncoTree latest-stable release_date from oncotree.mskcc.org."""
     try:
-        response = requests.get(ONCOTREE_VERSIONS_URL, timeout=60)
+        response = request('GET', ONCOTREE_VERSIONS_URL)
         if response.status_code != 200:
             return None
         data = response.json()
@@ -152,7 +206,7 @@ def get_ols_version(ontology_key: str) -> str | None:
 
     url = OLS_ONTOLOGY_URL.format(ols_id=ols_id)
     try:
-        response = requests.get(url, timeout=60)
+        response = request('GET', url)
         if response.status_code != 200:
             return None
         data = response.json()
@@ -191,22 +245,30 @@ def version_from_iri(version_iri: str | None) -> str | None:
 
 def get_http_last_modified_version(url: str) -> str | None:
     """Return YYYY-MM-DD from HTTP Last-Modified when OLS has no version."""
+    last_modified = None
     try:
-        response = requests.head(url, allow_redirects=True, timeout=60)
+        response = request('HEAD', url, allow_redirects=True)
         last_modified = response.headers.get('Last-Modified')
-        if not last_modified:
-            # Some hosts do not support HEAD; try a ranged GET
-            response = requests.get(
+    except requests.RequestException:
+        last_modified = None
+    if not last_modified:
+        # Some hosts do not support HEAD; try a ranged GET
+        try:
+            response = request(
+                'GET',
                 url,
                 headers={'Range': 'bytes=0-0'},
                 allow_redirects=True,
-                timeout=60,
+                stream=True,
             )
-            last_modified = response.headers.get('Last-Modified')
-        if last_modified:
-            return last_modified_to_date(last_modified)
-    except requests.RequestException:
-        return None
+            try:
+                last_modified = response.headers.get('Last-Modified')
+            finally:
+                response.close()
+        except requests.RequestException:
+            return None
+    if last_modified:
+        return last_modified_to_date(last_modified)
     return None
 
 
@@ -218,63 +280,141 @@ def last_modified_to_date(last_modified: str) -> str | None:
         return None
 
 
-def file_format_from_name(local_file_name: str) -> str:
-    ext = os.path.splitext(local_file_name)[1].lstrip('.').lower()
-    if ext in ('owl', 'obo', 'json', 'xml'):
-        return ext
-    return 'owl'
+def tar_gz_file(local_path: str, already_gzipped: bool) -> str:
+    """Pack the plain file at local_path into a .tar.gz. Return the archive path.
 
-
-def tar_gz_file(local_path: str) -> str:
-    """Create a .tar.gz archive containing local_path (basename only).
-
-    The archive name strips the original extension, e.g.
-    oncotree.json -> oncotree.tar.gz
+    A gzip download, such as oncotree.json.gz, is unpacked first. A plain
+    download is already the JSON member. The portal file is a tar.gz whose
+    member is oncotree.json, for example oncotree.tar.gz.
     """
+    if already_gzipped:
+        consume_gzip(f'{local_path}.gz', local_path)
     base_no_ext = os.path.splitext(local_path)[0]
     tar_path = f'{base_no_ext}.tar.gz'
-    print(f'Creating tar.gz: {tar_path}\n')
     with tarfile.open(tar_path, 'w:gz') as tar:
         tar.add(local_path, arcname=os.path.basename(local_path))
+    print(f'Creating tar.gz: {tar_path}')
     return tar_path
 
 
 def download_ontology_file(url: str, local_path: str) -> bool:
-    """Download url into local_path (uncompressed OWL/OBO).
+    """Download url. Returns True when the response was saved as local_path.gz.
 
-    If url ends with .gz (ChEBI), save as local_path.gz and gunzip to
-    local_path. Returns True when the .gz was downloaded (skip re-gzip).
+    If url ends with .gz (ChEBI), or the response Content-Encoding is gzip,
+    save those gzip bytes as local_path.gz and skip a second gzip later.
+    The saved .gz is read through to confirm it is complete. Nothing is
+    unpacked here. OncoTree unpacks oncotree.json.gz later in tar_gz_file.
+
+    Right now the response Content-Encoding is gzip for obi, clo, doid, bao,
+    and oncotree.
+
+    A short body or a gzip stream that ends early is downloaded again.
     """
     os.makedirs(os.path.dirname(local_path), exist_ok=True)
     gzip_path = f'{local_path}.gz'
+    save_gzip = url.rstrip('/').split('?', 1)[0].endswith('.gz')
+    last_error = None
+    for attempt in range(1, REQUEST_RETRIES + 1):
+        try:
+            return download_ontology_file_once(url, local_path, gzip_path, save_gzip)
+        except IncompleteDownload as exc:
+            last_error = exc
+        if attempt == REQUEST_RETRIES:
+            raise last_error
+        wait = REQUEST_BACKOFF_FACTOR * (2 ** (attempt - 1))
+        print(
+            f'{url} failed ({attempt}/{REQUEST_RETRIES}): {last_error}. '
+            f'Retrying in {wait}s.'
+        )
+        time.sleep(wait)
+    raise last_error
+
+
+def content_encodings(response) -> list[str]:
+    """Return Content-Encoding tokens, in header order.
+
+    Examples: 'gzip' -> ['gzip'], no header -> [], 'gzip, deflate' -> ['gzip', 'deflate'].
+    """
+    header = response.headers.get('Content-Encoding') or ''
+    return [token.strip().lower() for token in header.split(',') if token.strip()]
+
+
+def check_content_length(response, path: str, url: str) -> None:
+    """Raise IncompleteDownload when the saved file is not Content-Length bytes."""
+    expected = response.headers.get('Content-Length')
+    if expected is None:
+        return
+    actual = os.path.getsize(path)
+    if actual != int(expected):
+        raise IncompleteDownload(
+            f'{url} ended after {actual} bytes; Content-Length is {expected}'
+        )
+
+
+def consume_gzip(gzip_path: str, local_path: str | None) -> None:
+    """Read gzip_path to the end. Write local_path when it is set."""
+    try:
+        with gzip.open(gzip_path, 'rb') as src:
+            if local_path is None:
+                while src.read(1024 * 1024):
+                    pass
+            else:
+                with open(local_path, 'wb') as dst:
+                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+    except (EOFError, gzip.BadGzipFile) as exc:
+        raise IncompleteDownload(
+            f'{gzip_path} is not a complete gzip file: {exc}'
+        ) from exc
+    if local_path is None:
+        print(f'Checked gzip {gzip_path}')
+    else:
+        print(f'Gunzipping {gzip_path} -> {local_path}')
+
+
+def download_ontology_file_once(
+    url: str,
+    local_path: str,
+    gzip_path: str,
+    save_gzip: bool,
+) -> bool:
+    """Download once. Raise IncompleteDownload when the saved bytes are short.
+
+    A Content-Encoding of gzip is saved as the .gz file instead of being
+    decoded and compressed again. Returns True when that .gz is already saved.
+    The saved gzip is only read through; it is not unpacked.
+    """
     print(f'Downloading {url}')
-
-    response = requests.get(url, stream=True, timeout=600)
-    response.raise_for_status()
-
-    if url.rstrip('/').split('?', 1)[0].endswith('.gz'):
-        print(f'Saving gzip to {gzip_path}')
-        with open(gzip_path, 'wb') as outfile:
-            for chunk in response.iter_content(chunk_size=1024 * 1024):
-                if chunk:
-                    outfile.write(chunk)
-        print(f'Gunzipping {gzip_path} -> {local_path}\n')
-        with gzip.open(gzip_path, 'rb') as src, open(local_path, 'wb') as dst:
-            shutil.copyfileobj(src, dst, length=1024 * 1024)
-        return True
-
-    print(f'Saving to {local_path}')
-    with open(local_path, 'wb') as outfile:
-        for chunk in response.iter_content(chunk_size=1024 * 1024):
-            if chunk:
-                outfile.write(chunk)
-    return False
+    response = request('GET', url, stream=True)
+    try:
+        encodings = content_encodings(response)
+        keep_gzip = save_gzip or encodings == ['gzip']
+        destination = gzip_path if keep_gzip else local_path
+        print(f'Saving to {destination}')
+        with open(destination, 'wb') as outfile:
+            if encodings == ['gzip'] and not save_gzip:
+                response.raw.decode_content = False
+                shutil.copyfileobj(response.raw, outfile, length=1024 * 1024)
+            else:
+                for chunk in response.iter_content(chunk_size=1024 * 1024):
+                    if chunk:
+                        outfile.write(chunk)
+        # Skip the size check only when the saved bytes were decoded and
+        # Content-Length still describes the encoded transfer. None of the
+        # current ontology downloads take that path, so every file is checked.
+        if keep_gzip or not encodings:
+            check_content_length(response, destination, url)
+    finally:
+        response.close()
+    if not keep_gzip:
+        return False
+    consume_gzip(gzip_path, None)
+    return True
 
 
 def gzip_ontology_file(local_path: str) -> str:
     """Write a gzipped copy next to local_path (e.g. cl.owl -> cl.owl.gz)."""
     gzip_path = f'{local_path}.gz'
-    print(f'Gzipping {local_path} -> {gzip_path}\n')
+    print(f'Gzipping {local_path} -> {gzip_path}')
     with open(local_path, 'rb') as src, gzip.open(gzip_path, 'wb') as dst:
         shutil.copyfileobj(src, dst, length=1024 * 1024)
     return gzip_path
@@ -290,14 +430,94 @@ def format_version(version: str | None) -> str | None:
     return f'v{version}'
 
 
+def fetch_released_portal_file(file_set: str) -> tuple[dict | None, str | None]:
+    """Return the released reference file for a curated set.
+
+    The second value is a reason when there is no single released file to
+    compare, or when the portal request fails.
+    """
+    try:
+        response = request(
+            'GET',
+            f'{IGVF_API_BASE}/curated-sets/{file_set}/',
+        )
+        response.raise_for_status()
+        files = response.json().get('files') or []
+    except requests.RequestException as exc:
+        return None, f'could not read curated set {file_set}: {exc}'
+
+    released = [item for item in files if item.get('status') == 'released']
+    if not released:
+        return None, f'no released file in curated set {file_set}'
+    if len(released) > 1:
+        accessions = ', '.join(item['accession'] for item in released)
+        return None, (
+            f'curated set {file_set} has {len(released)} released files: {accessions}'
+        )
+
+    accession = released[0]['accession']
+    try:
+        file_response = request(
+            'GET',
+            f'{IGVF_API_BASE}/reference-files/{accession}/',
+        )
+        file_response.raise_for_status()
+    except requests.RequestException as exc:
+        return None, f'could not read released file {accession}: {exc}'
+    return file_response.json(), None
+
+
+def content_md5sum(path: str) -> str:
+    """MD5 of the uncompressed submitted file, matching portal content_md5sum."""
+    digest = hashlib.md5()
+    with gzip.open(path, 'rb') as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def portal_change_reason(
+    version: str | None,
+    content_md5: str,
+    portal_file: dict,
+) -> tuple[bool, str]:
+    """Return whether the download matches the released portal file, and why.
+
+    The file is the same only when version and content_md5sum are both equal.
+    Either difference makes the file new.
+    """
+    accession = portal_file['accession']
+    portal_version = format_version(portal_file.get('version'))
+    local_version = format_version(version)
+    portal_md5 = portal_file['content_md5sum'].strip().lower()
+    local_md5 = content_md5.strip().lower()
+    version_same = bool(local_version) and local_version == portal_version
+    md5_same = local_md5 == portal_md5
+    if version_same and md5_same:
+        return True, (
+            f'same as released {accession} '
+            f'(version {local_version}, content_md5sum {local_md5})'
+        )
+
+    parts = []
+    if not version_same:
+        parts.append(
+            f'version differs from released {accession}: '
+            f'portal {portal_version or "missing"}, new {local_version or "missing"}'
+        )
+    if not md5_same:
+        parts.append(
+            f'content_md5sum differs from released {accession}: '
+            f'portal {portal_md5}, new {local_md5}'
+        )
+    return False, '; '.join(parts)
+
+
 def build_file_metadata(release_info: dict, submitted_file_name: str) -> dict:
     """Build IGVF-style file metadata for one ontology file."""
-    fmt = file_format_from_name(release_info['local_file_name'])
-    if fmt == 'json':
-        fmt = 'tar'
     return {
         'content_type': 'ontology terms',
-        'file_format': fmt,
+        'file_format': release_info['file_format'],
         'award': DEFAULT_AWARD,
         'lab': DEFAULT_LAB,
         'file_set': release_info['file_set'],
@@ -327,14 +547,26 @@ def parse_args(argv=None):
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Examples:
   %(prog)s
+  %(prog)s --keep
   %(prog)s --dry-run
   %(prog)s --ontology xco,bao
   %(prog)s -o ontology_files_metadata.json""",
     )
     parser.add_argument(
+        '--keep',
+        action='store_true',
+        help=(
+            'Keep metadata even when version and content_md5sum match the '
+            'released portal file. By default those unchanged files are omitted.'
+        ),
+    )
+    parser.add_argument(
         '--dry-run',
         action='store_true',
-        help='Only resolve release info and write metadata JSON; do not download OWL files.',
+        help=(
+            'Resolve release info and write metadata JSON only. '
+            'Do not download files or compare them with the portal.'
+        ),
     )
     parser.add_argument(
         '-o',
@@ -363,25 +595,59 @@ def main(argv=None):
         os.makedirs(files_dir, exist_ok=True)
 
     metadata_by_ontology = {}
+    skipped_count = 0
     for key in ontology_keys:
         print(f'=== {key} ===')
         release_info = get_release_info(key)
         local_path = os.path.join(files_dir, release_info['local_file_name'])
         gzip_path = f'{local_path}.gz'
         tar_gz_path = f'{os.path.splitext(local_path)[0]}.tar.gz'
-        is_json = file_format_from_name(release_info['local_file_name']) == 'json'
+        is_tar = release_info['file_format'] == 'tar'
         if not args.dry_run:
-            already_gzipped = download_ontology_file(
-                release_info['download_url'], local_path
-            )
-            if is_json:
-                tar_gz_file(local_path)
-            elif not already_gzipped:
-                gzip_ontology_file(local_path)
-        submitted_file_name = tar_gz_path if is_json else gzip_path
-        metadata_by_ontology[key] = build_file_metadata(
-            release_info, submitted_file_name
+            try:
+                already_gzipped = download_ontology_file(
+                    release_info['download_url'], local_path
+                )
+                if is_tar:
+                    tar_gz_file(local_path, already_gzipped)
+                elif not already_gzipped:
+                    gzip_ontology_file(local_path)
+            except (IncompleteDownload, requests.RequestException, OSError) as exc:
+                reason = f'download failed: {exc}'
+                print(f'Skipping {key}: {reason}')
+                skipped_count += 1
+                continue
+        submitted_file_name = tar_gz_path if is_tar else gzip_path
+        if args.dry_run:
+            reason = 'dry run; not compared with the released portal file'
+            print(f'Keeping {key}: {reason}')
+            metadata = build_file_metadata(release_info, submitted_file_name)
+            metadata['reason_to_keep'] = reason
+            metadata_by_ontology[key] = metadata
+            continue
+        portal_file, portal_problem = fetch_released_portal_file(
+            release_info['file_set']
         )
+        local_content_md5 = content_md5sum(submitted_file_name)
+        if portal_problem:
+            is_same = False
+            reason = portal_problem
+        else:
+            is_same, reason = portal_change_reason(
+                release_info['version'],
+                local_content_md5,
+                portal_file,
+            )
+        if is_same and not args.keep:
+            print(f'Skipping {key}: {reason}')
+            skipped_count += 1
+            continue
+        if is_same:
+            reason = f'{reason}; kept with --keep'
+        print(f'Keeping {key}: {reason}')
+        metadata = build_file_metadata(release_info, submitted_file_name)
+        metadata['reason_to_keep'] = reason
+        metadata_by_ontology[key] = metadata
 
     today = date.today().isoformat()
     output_path = args.output or f'ontology_files_metadata-{today}.json'
@@ -390,16 +656,18 @@ def main(argv=None):
         'generated_at': datetime.now(timezone.utc).isoformat(),
         'ontology_files_dir': files_dir,
         'dry_run': args.dry_run,
+        'keep': args.keep,
         'files': metadata_by_ontology,
     }
 
     with open(output_path, 'w', encoding='utf-8') as outfile:
         json.dump(payload, outfile, indent=2, ensure_ascii=False)
         outfile.write('\n')
-
+    print()
     print(f'Metadata JSON written: {output_path}')
     print(f'Ontology files dir: {files_dir}')
     print(f'Files recorded: {len(metadata_by_ontology)}')
+    print(f'Files skipped: {skipped_count}')
     if args.dry_run:
         print('Dry run: no ontology files were downloaded.')
 
