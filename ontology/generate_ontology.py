@@ -116,7 +116,7 @@ def apply_term_metadata(terms, term_id, data, label_subject, ontology_key):
     terms[term_id]['is_obsolete'] = terms[term_id].get('is_obsolete', False) or data.is_obsolete(label_subject)
 
     prefix = term_id.split(':', 1)[0] if ':' in term_id else None
-    for field, value in data.definition_fields(label_subject, ontology_key).items():
+    for field, value in data.definition_fields(label_subject).items():
         if prefix in METADATA_AUTHORITY:
             terms[term_id][field] = value
         elif not terms[term_id].get(field):
@@ -345,9 +345,11 @@ def append_term_id(terms, term_id, field, node):
 
 
 def add_synonyms(terms, term_id, data, subject):
-    synonyms = data.getSynonyms(subject)
+    synonyms = data.get_synonyms(subject)
     if synonyms:
-        terms[term_id]['synonyms'] = list(set(terms[term_id].get('synonyms', []) + synonyms))
+        terms[term_id]['synonyms'] = list(dict.fromkeys(
+            terms[term_id].get('synonyms', []) + synonyms
+        ))
 
 
 ON_PROPERTY = N(OWL + 'onProperty')
@@ -419,7 +421,7 @@ def add_restriction(terms, term_id, data, restriction):
 
 
 def add_parents(terms, term_id, data, cls):
-    for parent in data.get_classDirectSupers(cls, excludeBnodes=False):
+    for parent in data.get_classDirectSupers(cls, exclude_bnodes=False):
         if is_blank(parent):
             add_restriction(terms, term_id, data, parent)
         else:
@@ -484,6 +486,9 @@ def add_class(terms, data, cls, ontology_key):
 def add_file_terms(terms, ontology_key, path):
     print("Processing file from:", path)
     data = Inspector(path)
+    # BAO is the only ontology whose class text is not in the portal file.
+    if ontology_key == 'bao':
+        data.load_bao_annotations()
     for cls in data.allclasses:
         add_class(terms, data, cls, ontology_key)
     add_blank_human_taxon_relations(terms, data, ontology_key)

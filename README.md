@@ -137,7 +137,7 @@ Fields on a term:
 * `preferred_name`: a short IGVF name, such as `ChIP-seq` for the ChIP-seq assay.
 * `definition`: the `IAO:0000115` text, or the EFO definition property. One string.
 * `description`: a Dublin Core description. One string.
-* `comments`: the `rdfs:comment` values. A list of strings. EFO and BAO do not store this field.
+* `comments`: the `rdfs:comment` values. A list of strings.
 * `synonyms`: exact and alternative synonyms. A list of strings.
 * `ancestors`: names of the term and its ancestors.
 * `systems`, `organs`, `cells`, `developmental`, `assay`, `category`, `objectives`, `types`: slim names. Each is a list, present when the term or an ancestor is in that slim.

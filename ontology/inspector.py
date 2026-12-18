@@ -2,6 +2,10 @@
 
 import collections
 import gzip
+import io
+import urllib.error
+import urllib.parse
+import urllib.request
 
 import pyoxigraph as ox
 
@@ -32,6 +36,7 @@ INTERSECTION_OF = N(OWL + 'intersectionOf')
 UNION_OF = N(OWL + 'unionOf')
 EQUIVALENT_CLASS = N(OWL + 'equivalentClass')
 DISJOINT_WITH = N(OWL + 'disjointWith')
+OWL_IMPORTS = N(OWL + 'imports')
 CLASS_TYPES = {N(OWL + 'Class'), N(RDFS + 'Class'), N(SKOS + 'Concept')}
 DATATYPE = RDFS + 'Datatype'
 USED_SUBJECT_AND_OBJECT = {SUBCLASS, EQUIVALENT_CLASS, DISJOINT_WITH}
@@ -41,7 +46,10 @@ NOT_A_REAL_CLASS = {OWL + 'Thing', OWL + 'Nothing', RDFS + 'Literal', RDFS + 'Re
 
 ALTERNATIVE_TERM = N(OBO + 'IAO_0000118')
 HAS_EXACT_SYNONYM = N(OBO_OWL + 'hasExactSynonym')
+HAS_RELATED_SYNONYM = N(OBO_OWL + 'hasRelatedSynonym')
 OBOINOWL_DEPRECATED = N(OBO_OWL + 'deprecated')
+# BAO vocabulary modules use this IRI, not oboInOwl:deprecated.
+OBO_DEPRECATED = N(OBO + 'deprecated')
 OBOINOWL_OBSOLETE_CLASS = N(OBO_OWL + 'ObsoleteClass')
 
 # OLS shows one heading per property. The heading is Definition for IAO:0000115
@@ -59,16 +67,30 @@ DEFINITION_FIELD = {
     DCTERMS_DESCRIPTION: 'description',
     COMMENT_IRI: 'comments',
 }
-# EFO and BAO replace the default list. Other loaded files leave it empty, so
-# OLS uses these four, in IRI order.
-EFO_DEFINITION_PROPERTIES = [IAO_DEFINITION, EFO_DEFINITION]
-DEFAULT_DEFINITION_PROPERTIES = [
+# Every ontology reads the same properties from its own file. EFO class
+# comments are rdfs:comment. BAO's text is in its vocabulary imports, recorded
+# below.
+DEFINITION_PROPERTIES = [
     IAO_DEFINITION,
+    EFO_DEFINITION,
     DC_DESCRIPTION,
     DCTERMS_DESCRIPTION,
     COMMENT_IRI,
 ]
+# Copied from a BAO vocabulary import into the store. Labels and definition
+# fields are recorded separately. Subclass triples are not copied, so an
+# import cannot add a class or an edge.
+BAO_IMPORT_STORE_PREDICATES = {
+    LABEL,
+    HAS_EXACT_SYNONYM,
+    ALTERNATIVE_TERM,
+    HAS_RELATED_SYNONYM,
+    OWL_DEPRECATED,
+    OBOINOWL_DEPRECATED,
+    OBO_DEPRECATED,
+}
 DEFINITION_PREDICATES = {N(iri) for iri in DEFINITION_FIELD}
+
 
 def is_blank(node):
     return isinstance(node, ox.BlankNode)
@@ -86,7 +108,27 @@ def ignorable(iri):
     return iri in NOT_A_REAL_CLASS or iri.startswith(XSD)
 
 
-class Inspector(object):
+def is_bao_vocabulary_import(iri):
+    """BAO's own modules. bao_external.owl and its /external/ slices are not."""
+    parsed = urllib.parse.urlparse(str(iri))
+    host = parsed.netloc.lower()
+    if host not in ('www.bioassayontology.org', 'bioassayontology.org'):
+        return False
+    return 'external' not in parsed.path.lower()
+
+
+def fetch_ontology_iri(iri):
+    """Download one RDF/XML ontology. Used for BAO vocabulary imports."""
+    request = urllib.request.Request(
+        iri, headers={'User-Agent': 'igvf-ontology'})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return response.read()
+    except urllib.error.URLError as exc:
+        raise ValueError(f'Could not read BAO import {iri}: {exc}') from exc
+
+
+class Inspector:
     """Load one OWL file and answer questions about its classes.
 
     The file is RDF/XML, plain or gzipped. After loading, ``allclasses`` holds
@@ -95,17 +137,52 @@ class Inspector(object):
     """
 
     def __init__(self, uri):
-        super(Inspector, self).__init__()
         self.source_path = uri
         self.store = ox.Store()
         # File order. The store index does not preserve it, and OLS uses it for
         # labels and definition-source properties.
         self._labels = collections.defaultdict(list)
-        self._definition_literals = collections.defaultdict(lambda: collections.defaultdict(list))
+        self._definition_literals = collections.defaultdict(
+            lambda: collections.defaultdict(list))
         opener = gzip.open if str(uri).endswith('.gz') else open
         with opener(uri, 'rb') as handle:
             self.store.bulk_extend(self._recording_quads(handle))
-        self.allclasses = self.__getAllClasses()
+        self.allclasses = self._all_classes()
+
+    def load_bao_annotations(self, fetch=None):
+        """Record labels and text from BAO's own vocabulary imports.
+
+        The portal file declares the classes and axioms. Their names,
+        definitions, and comments live in imported vocabulary files. Imports
+        under bao_external are skipped. Classes and edges from an import are
+        not added.
+        """
+        fetch = fetch or fetch_ontology_iri
+        seen = set()
+        pending = collections.deque(
+            node.value for node in self.objects(None, OWL_IMPORTS)
+            if isinstance(node, ox.NamedNode)
+        )
+        while pending:
+            iri = pending.popleft()
+            if iri in seen or not is_bao_vocabulary_import(iri):
+                continue
+            seen.add(iri)
+            print('Loading BAO import {}...'.format(iri))
+            payload = fetch(iri)
+            if isinstance(payload, str):
+                payload = payload.encode('utf-8')
+            copied = []
+            for quad in ox.parse(io.BytesIO(payload), format=ox.RdfFormat.RDF_XML):
+                if quad.predicate == OWL_IMPORTS and isinstance(quad.object, ox.NamedNode):
+                    pending.append(quad.object.value)
+                    continue
+                self._record_literal(quad)
+                if (quad.predicate in BAO_IMPORT_STORE_PREDICATES
+                        and isinstance(quad.subject, ox.NamedNode)):
+                    copied.append(quad)
+            if copied:
+                self.store.bulk_extend(copied)
 
     def _recording_quads(self, handle):
         for quad in ox.parse(handle, format=ox.RdfFormat.RDF_XML):
@@ -123,11 +200,11 @@ class Inspector(object):
         else:
             self._definition_literals[quad.subject.value][quad.predicate.value].append(record)
 
-    def definition_fields(self, subject, ontology_key):
+    def definition_fields(self, subject):
         """OLS heading to text for this class IRI. An empty heading is omitted."""
         by_property = self._definition_literals.get(node_text(subject), {})
         records = []
-        for iri in definition_properties(ontology_key):
+        for iri in DEFINITION_PROPERTIES:
             field = DEFINITION_FIELD[iri]
             for text, lang in by_property.get(iri, []):
                 records.append((text, lang, field))
@@ -190,14 +267,16 @@ class Inspector(object):
         return items
 
     def is_obsolete(self, subject):
-        # Check for owl:deprecated true or oboInOwl:deprecated true
-        for predicate in (OWL_DEPRECATED, OBOINOWL_DEPRECATED):
+        # Check for owl:deprecated true, oboInOwl:deprecated true, or the
+        # OBO deprecated property used by BAO vocabulary modules.
+        for predicate in (OWL_DEPRECATED, OBOINOWL_DEPRECATED, OBO_DEPRECATED):
             for obj in self.objects(subject, predicate):
                 if node_text(obj).lower() == 'true':
                     return True
 
         # Check if class is a subclass of oboInOwl:ObsoleteClass
-        for _subject, _predicate, _obj in self.triples(subject, SUBCLASS, OBOINOWL_OBSOLETE_CLASS):
+        for _subject, _predicate, _obj in self.triples(
+                subject, SUBCLASS, OBOINOWL_OBSOLETE_CLASS):
             return True
 
         # Check if the label starts with "obsolete:"
@@ -207,9 +286,9 @@ class Inspector(object):
 
         return False
 
-    def __getAllClasses(self):
-        # One pass over the store. A class is typed owl:Class, rdfs:Class, or
-        # skos:Concept, or it is used as a class and is not a built-in or an rdfs:Datatype.
+    def _all_classes(self):
+        # A class is typed owl:Class, rdfs:Class, or skos:Concept, or it is used
+        # as a class and is not a built-in or an rdfs:Datatype.
         declared = set()
         types = collections.defaultdict(set)
         used = set()
@@ -247,57 +326,41 @@ class Inspector(object):
                 if isinstance(member, ox.NamedNode):
                     used.add(member.value)
                 head = rest.get(head)
-        iris = set(declared)
-        for iri, type_iris in types.items():
-            if DATATYPE in type_iris:
-                iris.discard(iri)
-        for iri in used:
-            if ignorable(iri) or DATATYPE in types.get(iri, ()):
-                continue
-            iris.add(iri)
+        iris = {
+            iri for iri in set(declared) | used
+            if not ignorable(iri) and DATATYPE not in types.get(iri, ())
+        }
         return sort_uri_list_by_name([N(iri) for iri in iris])
 
-    # methods for getting ancestores and descendants of classes: by default, we do not include blank nodes
-    def get_classDirectSupers(self, aClass, excludeBnodes=True):
+    def get_classDirectSupers(self, a_class, exclude_bnodes=True):
         parents = set()
-        for obj in self.objects(aClass, SUBCLASS):
-            if obj != OWL_THING:
-                if excludeBnodes:
-                    if not is_blank(obj):
-                        parents.add(obj)
-                else:
-                    parents.add(obj)
+        for obj in self.objects(a_class, SUBCLASS):
+            if obj == OWL_THING:
+                continue
+            if exclude_bnodes and is_blank(obj):
+                continue
+            parents.add(obj)
         return list(parents)
 
-    def getSynonyms(self, anEntity):
-
+    def get_synonyms(self, entity):
+        """Exact, alternative, and related synonyms, in file order."""
         synonyms = []
-        # Uberon synonyms and EFO synonyms
-        for obj in self.objects(anEntity, HAS_EXACT_SYNONYM):
-            synonyms += [node_text(obj)]
-        # OBO synonyms
-        for obj in self.objects(anEntity, ALTERNATIVE_TERM):
-            synonyms += [node_text(obj)]
-        return list(set(synonyms))
+        for predicate in (HAS_EXACT_SYNONYM, ALTERNATIVE_TERM, HAS_RELATED_SYNONYM):
+            for obj in self.objects(entity, predicate):
+                text = node_text(obj)
+                if text:
+                    synonyms.append(text)
+        return list(dict.fromkeys(synonyms))
 
 
 def sort_uri_list_by_name(uri_list):
 
-    def get_last_bit(uri_string):
+    def local_name(uri_string):
         if '#' in uri_string:
-            x = uri_string.split('#')[1]
-        else:
-            x = uri_string.split('/')[-1]
-        return x
+            return uri_string.split('#')[1]
+        return uri_string.split('/')[-1]
 
-    return sorted(uri_list, key=lambda uri: get_last_bit(node_text(uri)))
-
-
-def definition_properties(ontology_key):
-    """Definition-source properties OLS uses for this ontology, in visit order."""
-    if ontology_key in ('efo', 'bao'):
-        return EFO_DEFINITION_PROPERTIES
-    return DEFAULT_DEFINITION_PROPERTIES
+    return sorted(uri_list, key=lambda uri: local_name(node_text(uri)))
 
 
 def prefer_literals(records):
@@ -312,12 +375,16 @@ def prefer_literals(records):
 
 
 def prefer_field_literals(records):
-    """Same language choice as prefer_literals, across every definition property."""
-    english = [(text, field) for text, lang, field in records if lang.lower() == 'en']
-    if english:
-        return english
-    untagged = [(text, field) for text, lang, field in records if lang == '']
-    if untagged:
-        return untagged
-    return [(text, field) for text, _lang, field in records]
+    """Language choice of prefer_literals, applied to each field on its own.
+
+    An English definition does not drop an untagged comment or description.
+    """
+    by_field = collections.defaultdict(list)
+    for text, lang, field in records:
+        by_field[field].append((text, lang))
+    chosen = []
+    for field, field_records in by_field.items():
+        for text in prefer_literals(field_records):
+            chosen.append((text, field))
+    return chosen
 
